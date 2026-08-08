@@ -48,34 +48,59 @@ jobs:
 
       # Bump stale ecosystem pins in every package.json that has them.
       # Add an extra line per workspace package (e.g. apps/admin) as needed.
+      #
+      # NOTE: logs go to $RUNNER_TEMP, never the working tree. A stray file in
+      # the repo root makes the tree permanently dirty, and create-pull-request
+      # commits ANY dirty state — which opens a no-op PR on every single run.
       - name: Sync ecosystem pins
         id: sync
         run: |
-          pnpm exec sync-ecosystem . | tee sync.out
+          set -euo pipefail
+          out="$RUNNER_TEMP/sync.out"
+          pnpm exec sync-ecosystem . | tee "$out"
           # Uncomment for monorepos:
-          # pnpm exec sync-ecosystem apps/admin | tee -a sync.out
+          # pnpm exec sync-ecosystem apps/admin | tee -a "$out"
+
+          # sync-ecosystem emits the actual bumps between ---changes--- markers.
+          # Gate the PR on THAT, not on a dirty tree, so a run where every pin is
+          # already current opens nothing.
+          changes="$(awk '/^---changes---$/{f=!f; next} f' "$out" | sed 's/^/  - /')"
+          if [ -n "$changes" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            { echo 'bumps<<EOF'; echo "$changes"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$out" >> "$GITHUB_STEP_SUMMARY"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
 
       - name: Refresh lockfile
+        if: steps.sync.outputs.changed == 'true'
         run: pnpm install --lockfile-only
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
 
       - name: Open / update the re-pin PR
+        if: steps.sync.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v6
         with:
           branch: chore/ecosystem-sync
           title: "chore: re-pin ecosystem packages to latest"
           commit-message: "chore: re-pin ecosystem packages to latest (auto)"
+          # Allow-list what may be committed, so an unexpected artifact can
+          # never ride along. Add workspace package.json paths as needed.
+          add-paths: |
+            package.json
+            pnpm-lock.yaml
           body: |
             Automated re-pin of the marketing-engine ecosystem packages to their
             latest published versions, keeping this repo in lockstep and green on
             the `ecosystem-pins-current` gate.
 
-            ```
-            ${{ steps.sync.outputs.stdout }}
-            ```
+            Bumps in this PR:
 
-            See the job log for the exact bumps. Review the lockfile diff and merge.
+            ${{ steps.sync.outputs.bumps }}
+
+            Review the lockfile diff and merge.
           delete-branch: true
